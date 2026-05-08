@@ -1,81 +1,82 @@
 #include "slam/SlamPlayer.hh"
-#include "ConsoleLogger.hh"
-#include "slam/Preprocessor.hh"
-#include "slam/Slam.hh"
-#include "slam/Transform.hh"
 #include "timing/timing.hh"
 #include <thread>
 
 namespace mslam {
 
-const int g_init_scans = 5;
-
 SlamPlayer::SlamPlayer(const std::filesystem::path &file,
                        const std::shared_ptr<ILog> &logger,
-                       const SlamConfiguration &config,
-                       const std::shared_ptr<IMap> &map)
-    : player_(file), logger_(logger), config_(config), map_(map) {}
+                       const SlamConfiguration &config)
+    : player_(file), logger_(logger), config_(config) {}
 
-void SlamPlayer::run() {
+void SlamPlayer::init() {}
 
-  auto slam_logger = std::make_shared<ConsoleLogger>();
-  slam_logger->setLevel(ILog::Level::INFO);
+void SlamPlayer::startSampling() { started_ = true; }
 
-  auto preprocessor = std::make_shared<Preprocessor>(config_.preprocessor);
-  mslam::Slam slam(slam_logger, config_.parameters, map_);
+void SlamPlayer::stopSampling() {
+  started_ = false;
+  end_of_file_ = true;
+}
 
-  int init_scan_count = 0;
+std::shared_ptr<msensor::Scan3DI> SlamPlayer::getScan() {
+  if (!started_) {
+    return nullptr;
+  }
 
-  while (player_.next()) {
+  if (scan_queue_.empty() && !fillUntilScanAvailable()) {
+    return nullptr;
+  }
 
+  auto scan = scan_queue_.front();
+  scan_queue_.pop();
+  return scan;
+}
+
+std::optional<msensor::IMUData> SlamPlayer::getImuData() {
+  if (!started_ || imu_queue_.empty()) {
+    return std::nullopt;
+  }
+
+  const auto imu = imu_queue_.front();
+  imu_queue_.pop();
+  return imu;
+}
+
+bool SlamPlayer::fillUntilScanAvailable() {
+  while (!end_of_file_ && scan_queue_.empty()) {
     const auto time_start = timing::getNowUs();
+
+    if (!player_.next()) {
+      end_of_file_ = true;
+      break;
+    }
 
     const auto &entry = player_.getLastEntry();
 
     if (entry.entry_case() == sensors::RecordingEntry::kImu) {
-      const auto imudata = fromEntryToImu(entry);
-      if (!config_.with_imu) {
-        continue;
+      if (config_.with_imu) {
+        imu_queue_.push(fromEntryToImu(entry));
       }
-      slam.Predict(imudata);
-
     } else if (entry.entry_case() == sensors::RecordingEntry::kScan) {
-      auto scan = fromEntryScan3D(entry);
-      if (!config_.with_lidar) {
-        continue;
+      if (config_.with_lidar) {
+        scan_queue_.push(fromEntryScan3D(entry));
       }
-
-      if (init_scan_count < g_init_scans) {
-        map_->addScan(*scan.points);
-        init_scan_count++;
-        logger_->log(ILog::Level::INFO, "Init scan {}/{}. Map points: {}",
-                     init_scan_count, g_init_scans,
-                     map_->getPointCloudRepresentation().size());
-        continue;
-      }
-
-      auto filtered_scan = preprocessor->downsample(scan);
-
-      slam.Update(*filtered_scan);
-      transformCloud(slam.getTransform(), *filtered_scan->points);
-      map_->addScan(*filtered_scan->points);
-      const auto pose = slam.getPose();
-      logger_->log(ILog::Level::INFO,
-                   "Pose: {:.3f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f}", pose[0],
-                   pose[1], pose[2], pose[3], pose[4], pose[5]);
     }
 
     const auto delta_time = timing::getNowUs() - time_start;
     const auto time_delay =
         config_.player_config.entry_delay_ms * 1000 - delta_time;
 
-    /// \todo fix for imu and lidar updates at any time.
     if (time_delay > 0) {
       std::this_thread::sleep_for(std::chrono::microseconds(time_delay));
     }
   }
 
-  std::cout << "Finished Slam player." << std::endl;
+  if (end_of_file_ && scan_queue_.empty()) {
+    logger_->log(ILog::Level::INFO, "Finished Slam player.");
+  }
+
+  return !scan_queue_.empty();
 }
 
 msensor::IMUData
@@ -84,13 +85,18 @@ SlamPlayer::fromEntryToImu(const sensors::RecordingEntry &entry) {
           entry.imu().gx(),       entry.imu().gy(), entry.imu().gz(),
           entry.imu().timestamp()};
 }
-msensor::Scan3D
+std::shared_ptr<msensor::Scan3DI>
 SlamPlayer::fromEntryScan3D(const sensors::RecordingEntry &entry) {
-  msensor::Scan3D scan;
+  auto scan = std::make_shared<msensor::Scan3DI>();
   for (const auto &pt : entry.scan().points()) {
-    scan.points->emplace_back(pt.x(), pt.y(), pt.z());
+    msensor::Point3I point;
+    point.x = pt.x();
+    point.y = pt.y();
+    point.z = pt.z();
+    point.intensity = 0.0f;
+    scan->points->emplace_back(point);
   }
-  scan.timestamp = entry.scan().timestamp();
+  scan->timestamp = entry.scan().timestamp();
   return scan;
 }
 
